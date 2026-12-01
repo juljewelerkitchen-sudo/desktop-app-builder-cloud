@@ -37,7 +37,7 @@ const mainScript = [
 function createApp(options={}) {
  const secret=options.secret || process.env.BUILDER_TOKEN || '';
  if(secret.length<32) throw Error('BUILDER_TOKEN must be at least 32 characters');
- const base=(options.baseUrl || process.env.PUBLIC_BASE_URL || '').replace(/\/$/,'');
+ const base=(options.baseUrl || process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/,'');
  const root=options.root || path.join(os.tmpdir(),'desktop-builder-'+crypto.randomUUID());
  const builder=options.builder || defaultBuild;
  const projects=new Map();
