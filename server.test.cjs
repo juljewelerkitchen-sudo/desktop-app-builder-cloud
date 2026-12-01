@@ -19,7 +19,7 @@ test('MCP draft, revision, explicit approval, protected access, build state and 
  const tool=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).body.result;
  const unpack=r=>JSON.parse(r.content[0].text);
  assert.equal((await rpc('tools/list',{},false)).status,401);
- assert.equal((await rpc('tools/list',{})).body.result.tools.length,11);
+ assert.equal((await rpc('tools/list',{})).body.result.tools.length,12);
  const data={name:'Тест',html:'<h1>Тест</h1>',css:'',js:''};
  const draft=unpack(await tool('create_draft',data));assert.equal(draft.status,'draft');
  const a={project_id:draft.project_id,revision:1};
@@ -132,4 +132,60 @@ test('OAuth introspection rejects invalid identity, audience, scope and expirati
  assert.equal(create.status,200);const p=JSON.parse((await create.json()).result.content[0].text);
  const access=await rpc('other','build_status',{project_id:p.project_id});assert.equal((await access.json()).result.isError,true);
  console.log('OAUTH_VALIDATION_TEST: PASS issuer, subject, audience, scope, expiry and isolation (mock provider)');
+});
+
+test('Persistent project and language survive server restart, with isolated storage accounts',async t=>{
+ const crypto=require('node:crypto'), secretA='a'.repeat(48),secretB='b'.repeat(48);
+ const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+ const records=new Map(), prefs=new Map();
+ const storage={async call(owner,operation,payload={}){
+  if(operation==='health')return {ok:true,storage:'supabase'};
+  if(operation==='get_language')return {language:prefs.get(owner)||'ru',selected:prefs.has(owner)};
+  if(operation==='set_language'){prefs.set(owner,payload.language);return {language:payload.language,selected:true};}
+  if(operation==='list')return [...records.values()].filter(p=>p.owner===owner);
+  if(operation==='create'){const p={...payload,owner,id:crypto.randomUUID(),revision:1};records.set(p.id,p);return p;}
+  const p=records.get(payload.id);if(!p||p.owner!==owner)return null;
+  if(operation==='get')return p;
+  if(operation==='revise'){if(p.revision!==payload.revision)return null;const next={...p,html:payload.html,css:payload.css,js:payload.js,revision:p.revision+1};records.set(p.id,next);return next;}
+  throw Error('unexpected operation');
+ }};
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'persistent-test-'));
+ let server;
+ async function start(){server=createApp({accountHashes:{alice:hash(secretA),bob:hash(secretB)},root,baseUrl:'https://example.test',storage});await new Promise(r=>server.listen(0,'127.0.0.1',r));}
+ async function stop(){if(server?.listening){server.closeAllConnections();await new Promise(r=>server.close(r));}}
+ t.after(async()=>{await stop();await fs.rm(root,{recursive:true,force:true});});
+ const invoke=async(token,name,args={})=>{
+  const r=await fetch('http://127.0.0.1:'+server.address().port+'/mcp',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+  const res=(await r.json()).result;return res.isError?{error:res.content[0].text}:JSON.parse(res.content[0].text);
+ };
+ await start();
+ await invoke(secretA,'set_language',{language:'en'});
+ const p=await invoke(secretA,'create_draft',{name:'Persist',html:'<h1>Test</h1>',css:'',js:''});
+ assert.equal(p.language,'en');
+ const share=await invoke(secretA,'share_project',{project_id:p.project_id,confirm_share:true});
+ const copy=await invoke(secretB,'import_project',{share_code:share.share_code});assert.notEqual(copy.project_id,p.project_id);
+ await stop();await start();
+ assert.equal((await invoke(secretA,'get_preferences')).language,'en');
+ assert.equal((await invoke(secretB,'get_preferences')).language,'ru');
+ assert.equal((await invoke(secretA,'get_project',{project_id:p.project_id})).html,'<h1>Test</h1>');
+ assert.ok((await invoke(secretB,'get_project',{project_id:p.project_id})).error);
+ assert.equal((await invoke(secretB,'list_projects')).projects.length,1);
+ const revised=await invoke(secretA,'revise_draft',{project_id:p.project_id,revision:1,html:'<h1>Updated</h1>',css:'',js:''});
+ assert.equal(revised.revision,2);
+ assert.ok((await invoke(secretA,'revise_draft',{project_id:p.project_id,revision:1,html:'Stale',css:'',js:''})).error);
+ console.log('PERSISTENCE_MOCK_TEST: PASS restart, ownership, revision, share copy and language');
+});
+test('Supabase OAuth rejects wrong resource audience and accepts only verified configured client',async t=>{
+ const issuer='https://issuer.example.test/auth/v1', resource='https://example.test/mcp', clientId='approved-client';
+ const subject='aa11aa11-aa11-4aa1-8aa1-aa11aa11aa11';
+ const valid={iss:issuer,sub:subject,client_id:clientId,aud:resource,scope:'desktop:use',role:'authenticated',exp:Math.floor(Date.now()/1000)+3600};
+ const tok=c=>'e30.'+Buffer.from(JSON.stringify(c)).toString('base64url')+'.fixture';
+ const verified=tok(valid);
+ const server=createApp({baseUrl:'https://example.test',storage:{call:async()=>({ok:true,storage:'supabase',language:'ru',selected:false})},supabaseAuth:{issuer,clientId,publishableKey:'fixture'},fetch:async(url,opt)=>({ok:opt.headers.Authorization==='Bearer '+verified,json:async()=>({id:subject})})});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));});
+ const url='http://127.0.0.1:'+server.address().port+'/mcp';
+ const call=token=>fetch(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'ping'})});
+ assert.equal((await call(verified)).status,200);
+ for(const claims of [{...valid,aud:'authenticated'},{...valid,client_id:'other'},{...valid,scope:'openid'},{...valid,exp:1},{...valid,sub:'bb11aa11-aa11-4aa1-8aa1-aa11aa11aa11'}])assert.equal((await call(tok(claims))).status,401);
+ console.log('SUPABASE_AUTH_MOCK_TEST: PASS strict resource, client, expiry, scope and issuer verification');
 });
