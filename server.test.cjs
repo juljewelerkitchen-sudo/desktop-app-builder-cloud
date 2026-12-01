@@ -19,7 +19,7 @@ test('MCP draft, revision, explicit approval, protected access, build state and 
  const tool=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).body.result;
  const unpack=r=>JSON.parse(r.content[0].text);
  assert.equal((await rpc('tools/list',{},false)).status,401);
- assert.equal((await rpc('tools/list',{})).body.result.tools.length,4);
+ assert.equal((await rpc('tools/list',{})).body.result.tools.length,11);
  const data={name:'Тест',html:'<h1>Тест</h1>',css:'',js:''};
  const draft=unpack(await tool('create_draft',data));assert.equal(draft.status,'draft');
  const a={project_id:draft.project_id,revision:1};
@@ -73,4 +73,63 @@ test('Real Windows NSIS installer through the MCP API',{timeout:16*60*1000},asyn
  const hash=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
  assert.equal(hash(bytes),hash(original));
  console.log('REAL_INSTALLER_TEST: PASS bytes='+bytes.length+' sha256='+hash(bytes)+' PE signature valid, download verified');
+});
+
+test('Individual accounts, language settings and consensual sharing',async t=>{
+ const crypto=require('node:crypto'), root=await fs.mkdtemp(path.join(os.tmpdir(),'accounts-test-'));
+ const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
+ const alice='a'.repeat(48),bob='b'.repeat(48);
+ const server=createApp({accountHashes:{alice:hash(alice),bob:hash(bob)},root,baseUrl:'https://example.test',builder:async dir=>{await fs.mkdir(path.join(dir,'dist'));await fs.writeFile(path.join(dir,'dist','installer.exe'),'MZ test fixture');}});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));await fs.rm(root,{recursive:true,force:true});});
+ const base='http://127.0.0.1:'+server.address().port;
+ const call=async(token,name,args={})=>{
+  const response=await fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+  assert.equal(response.status,200);const r=(await response.json()).result;return r.isError?{error:r.content[0].text}:JSON.parse(r.content[0].text);
+ };
+ assert.equal((await call(alice,'set_language',{language:'en'})).language,'en');
+ assert.equal((await call(bob,'get_preferences')).language,'ru');
+ const p=await call(alice,'create_draft',{name:'Private',html:'<h1>Private</h1>',css:'',js:''});
+ assert.equal(p.language,'en');
+ assert.equal((await call(bob,'list_projects')).projects.length,0);
+ assert.match((await call(bob,'build_status',{project_id:p.project_id})).error,/Проект не найден/);
+ assert.ok((await call(bob,'revise_draft',{project_id:p.project_id,revision:1,html:'X',css:'',js:''})).error);
+ assert.ok((await call(bob,'build_installer',{project_id:p.project_id,revision:1,confirm_build:true})).error);
+ assert.ok((await call(bob,'share_project',{project_id:p.project_id,confirm_share:true})).error);
+ assert.ok((await call(alice,'share_project',{project_id:p.project_id,confirm_share:false})).error);
+ const share=await call(alice,'share_project',{project_id:p.project_id,confirm_share:true});
+ assert.ok((await call(bob,'revoke_share',{share_code:share.share_code})).error);
+ const copy=await call(bob,'import_project',{share_code:share.share_code});
+ assert.notEqual(copy.project_id,p.project_id);assert.equal(copy.name,'Private');
+ assert.ok((await call(bob,'import_project',{share_code:share.share_code})).error);
+ assert.ok((await call(alice,'build_status',{project_id:copy.project_id})).error);
+ const changed=await call(bob,'revise_draft',{project_id:copy.project_id,revision:1,html:'<h1>Copy</h1>',css:'',js:''});
+ assert.equal(changed.revision,2);assert.equal((await call(alice,'build_status',{project_id:p.project_id})).revision,1);
+ await call(alice,'build_installer',{project_id:p.project_id,revision:1,confirm_build:true});
+ let status;
+ for(let i=0;i<100;i++){status=await call(alice,'build_status',{project_id:p.project_id});if(status.status!=='building')break;await new Promise(r=>setTimeout(r,20));}
+ assert.equal(status.status,'ready');
+ assert.ok((await call(bob,'share_installer',{project_id:p.project_id,confirm_share:true})).error);
+ assert.ok((await call(alice,'share_installer',{project_id:p.project_id,confirm_share:false})).error);
+ const shared=await call(alice,'share_installer',{project_id:p.project_id,confirm_share:true});
+ const url=base+new URL(shared.share_url).pathname;
+ assert.equal((await fetch(url)).status,200);
+ assert.equal((await call(alice,'revoke_share',{share_code:shared.share_code})).revoked,true);
+ assert.equal((await fetch(url)).status,404);
+ console.log('ACCOUNT_ISOLATION_TEST: PASS languages, project copies, consent and share revocation');
+});
+test('OAuth introspection rejects invalid identity, audience, scope and expiration',async t=>{
+ const issuer='https://issuer.example.test', resource='https://example.test/mcp';
+ const valid={active:true,iss:issuer,sub:'alice',aud:resource,scope:'desktop:use',exp:Math.floor(Date.now()/1000)+3600};
+ const variants={valid,other:{...valid,sub:'bob'},badAudience:{...valid,aud:'https://other.example.test'},badScope:{...valid,scope:'other'},expired:{...valid,exp:1},inactive:{...valid,active:false},badIssuer:{...valid,iss:'https://other.example.test'},noSubject:{...valid,sub:''}};
+ const server=createApp({baseUrl:'https://example.test',oauth:{issuer,endpoint:issuer+'/introspect',clientId:'test',clientSecret:'fixture'},fetch:async(url,options)=>({ok:true,json:async()=>variants[options.body.get('token')]||{active:false}})});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));});
+ const base='http://127.0.0.1:'+server.address().port;
+ const rpc=async(token,name,args={})=>fetch(base+'/mcp',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+ const meta=await (await fetch(base+'/.well-known/oauth-protected-resource')).json();assert.equal(meta.resource,resource);
+ for(const token of ['badAudience','badScope','expired','inactive','badIssuer','noSubject'])assert.equal((await rpc(token,'get_preferences')).status,401);
+ const create=await rpc('valid','create_draft',{name:'OAuth fixture',html:'<h1>Demo</h1>',css:'',js:''});
+ assert.equal(create.status,200);const p=JSON.parse((await create.json()).result.content[0].text);
+ const access=await rpc('other','build_status',{project_id:p.project_id});assert.equal((await access.json()).result.isError,true);
+ console.log('OAUTH_VALIDATION_TEST: PASS issuer, subject, audience, scope, expiry and isolation (mock provider)');
 });
